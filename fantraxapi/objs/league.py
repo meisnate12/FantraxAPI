@@ -70,17 +70,25 @@ class League:
         self.end_date = datetime.fromtimestamp(responses[0]["fantasySettings"]["season"]["endDate"] / 1e3)
         self.positions = {k: Position(self, v) for k, v in responses[0]["positionMap"].items()}
         self.status = {k: Status(self, v) for k, v in responses[1]["allObjs"].items() if "name" in v}
-        period_to_day_list = {}
-        for s in responses[4]["displayedLists"]["periodList"]:
-            period, s = s.split(" ", maxsplit=1)
-            period_to_day_list[s[5:-1]] = int(period)
         self.scoring_dates = {}
-        for day in responses[2]["dates"]:
-            scoring_date = datetime.strptime(day["object1"], "%Y-%m-%d").date()
-            key = scoring_date.strftime("%b %d")
-            if "0" in key and not key.endswith("0"):
-                key = key.replace("0", "")
-            self.scoring_dates[period_to_day_list[key]] = scoring_date
+        for entry in responses[4]["displayedLists"]["periodList"]:
+            # Each entry is either "<period> (<start> - <end>)" for weekly
+            # leagues or "<period> (<weekday> <mon> <day>)" for daily leagues.
+            # Parse the period number and its first calendar date directly.
+            # The previous approach reformatted each date and matched it back
+            # against the period list, which raised KeyError for any league
+            # whose periods span a date range (e.g. weekly football leagues).
+            match = re.match(r"\s*(\d+)\s*\((.+?)\)\s*$", entry)
+            if not match:
+                continue
+            period_number = int(match.group(1))
+            start_token = match.group(2).split(" - ")[0].strip()
+            month_day = " ".join(start_token.split()[-2:])  # drop weekday if present
+            parsed = datetime.strptime(f"{month_day} 2000", "%b %d %Y")
+            # The period list omits years; a month earlier than the season's
+            # start month rolls over to the next year (e.g. January playoffs).
+            year = self.start_date.year if parsed.month >= self.start_date.month else self.start_date.year + 1
+            self.scoring_dates[period_number] = date(year, parsed.month, parsed.day)
         self.scoring_periods = {p["value"]: ScoringPeriod(self, p) for p in responses[3]["displayedLists"]["scoringPeriodList"] if p["name"] != "Full Season"}
         self._scoring_periods_lookup = None
         self._update_teams(responses[3]["fantasyTeams"])
