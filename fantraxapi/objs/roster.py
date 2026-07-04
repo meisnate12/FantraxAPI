@@ -11,6 +11,14 @@ if TYPE_CHECKING:
     from .team import Team
 
 
+def _int_or_none(value: str) -> int | None:
+    """Parse an integer, returning None for non-numeric values like "Unlimited"."""
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
+
+
 class Roster(FantraxBaseObject):
     """Represents a Player's Roster.
 
@@ -20,11 +28,11 @@ class Roster(FantraxBaseObject):
         period_number (int): Daily Period Number.
         period_date (date): Daily Period Date.
         active (int): Number of Players in Active Slots.
-        active_max (int): Max Number of Players that can be in Active Slots.
+        active_max (int | None): Max Number of Players that can be in Active Slots (None if unlimited).
         reserve (int): Number of Players in Reserve Slots.
-        reserve_max (int): Max Number of Players that can be in Reserve Slots.
+        reserve_max (int | None): Max Number of Players that can be in Reserve Slots (None if unlimited).
         injured (int): Number of Players in Injured Slots.
-        injured_max (int): Max Number of Players that can be in Injured Slots.
+        injured_max (int | None): Max Number of Players that can be in Injured Slots (None if unlimited).
         rows (list[RosterRow]): List of RosterRows in the Roster.
 
     """
@@ -36,11 +44,11 @@ class Roster(FantraxBaseObject):
         self.period_date: date = self.league.scoring_dates[self.period_number]
         lookup: dict[str, dict] = {d["name"]: d for d in self._data["miscData"]["statusTotals"]}
         self.active: int = int(lookup["Active"]["total"]) if "Active" in lookup else 0
-        self.active_max: int = int(lookup["Active"]["max"]) if "Active" in lookup else 0
+        self.active_max: int | None = _int_or_none(lookup["Active"]["max"]) if "Active" in lookup else 0
         self.reserve: int = int(lookup["Reserve"]["total"]) if "Reserve" in lookup else 0
-        self.reserve_max: int = int(lookup["Reserve"]["max"]) if "Reserve" in lookup else 0
+        self.reserve_max: int | None = _int_or_none(lookup["Reserve"]["max"]) if "Reserve" in lookup else 0
         self.injured: int = int(lookup["Inj Res"]["total"]) if "Inj Res" in lookup else 0
-        self.injured_max: int = int(lookup["Inj Res"]["max"]) if "Inj Res" in lookup else 0
+        self.injured_max: int | None = _int_or_none(lookup["Inj Res"]["max"]) if "Inj Res" in lookup else 0
         self.rows = []
         for stats_group, schedule_group in zip(self._data["tables"], data[1]["tables"]):
             stats_header = stats_group["header"]["cells"]
