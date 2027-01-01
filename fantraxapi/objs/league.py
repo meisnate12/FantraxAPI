@@ -1,12 +1,16 @@
-import re
 from datetime import date, datetime
-from typing import ParamSpec
 
 from requests import Session
 
-from fantraxapi import NotLoggedIn, NotTeamInLeague, api
-
-from ..exceptions import DateNotInSeason, PeriodNotInSeason
+from .. import api
+from ..exceptions import (
+    DateNotInSeason,
+    FantraxException,
+    NotLoggedIn,
+    NotTeamInLeague,
+    PeriodNotInSeason,
+)
+from ._parse import period_number
 from .player import LivePlayer
 from .position import Position, PositionCount
 from .roster import Roster
@@ -18,7 +22,70 @@ from .trade import Trade
 from .trade_block import TradeBlock
 from .transaction import Transaction
 
-Param = ParamSpec("Param")
+
+def _index_playoff_brackets(bracket_responses: list[dict]) -> dict[int, list[tuple[str | None, dict]]]:
+    """Map playoff period number to its secondary bracket tables.
+
+    Returns a dict of ``period_number -> [(bracket_name, table), ...]`` built
+    from the non-primary playoff standings views.
+    """
+    other_data: dict[int, list[tuple[str | None, dict]]] = {}
+    for bracket_response in bracket_responses:
+        other_id = bracket_response["displayedSelections"]["view"]
+        name = next((tab["name"] for tab in bracket_response["displayedLists"]["tabs"] if tab["id"] == other_id), None)
+        for obj in bracket_response["tableList"]:
+            if obj["caption"] == "Standings":
+                continue
+            other_data.setdefault(period_number(obj["caption"]), []).append((name, obj))
+    return other_data
+
+
+def _group_transaction_rows(rows: list[dict]) -> list[list[dict]]:
+    """Group consecutive transaction rows that share a ``txSetId``."""
+    groups: list[list[dict]] = []
+    current: list[dict] = []
+    for row in rows:
+        if current and row["txSetId"] != current[0]["txSetId"]:
+            groups.append(current)
+            current = []
+        current.append(row)
+    if current:
+        groups.append(current)
+    return groups
+
+
+def _build_scorer_map(response: dict) -> dict[str, dict]:
+    """Flatten the nested ``scorerMap`` structure into ``{scorerId: scorer}``."""
+    scorer_map: dict[str, dict] = {}
+    for by_team in response["scorerMap"].values():
+        for by_status in by_team.values():
+            for players in by_status.values():
+                for player in players:
+                    scorer = player["scorer"]
+                    scorer_map.setdefault(scorer["scorerId"], scorer)
+    return scorer_map
+
+
+def _active_team_ids(response: dict) -> set[str]:
+    """Return the set of team IDs taking part in a live matchup."""
+    active: set[str] = set()
+    for matchup in response["matchups"]:
+        active.update(matchup.split("_"))
+    return active
+
+
+def _build_category_lookup(response: dict) -> dict[str, dict]:
+    """Flatten ``scoringCategoriesPerGroup`` into ``{scipId: category}``.
+
+    Maps each scoring-category id (the ``scipId`` used in a scorer's per-category
+    stats) to its definition (name/shortName), so live scores can label the
+    category breakdown the response provides.
+    """
+    lookup: dict[str, dict] = {}
+    for categories in response.get("scoringCategoriesPerGroup", {}).values():
+        for category in categories:
+            lookup[category["id"]] = category
+    return lookup
 
 
 class League:
@@ -51,8 +118,10 @@ class League:
         self.session: Session = Session() if session is None else session
         self.name: str = ""
         self.year: str = ""
-        self.start_date: datetime | None = None
-        self.end_date: datetime | None = None
+        # start_date/end_date are populated by reset_info() below (always called from
+        # __init__), so they are non-optional datetimes for the object's whole lifetime.
+        self.start_date: datetime
+        self.end_date: datetime
         self.positions: dict[str, Position] = {}
         self.status: dict[str, Status] = {}
         self.scoring_periods: dict[int, ScoringPeriod] = {}
@@ -77,9 +146,10 @@ class League:
         self.scoring_dates = {}
         for day in responses[2]["dates"]:
             scoring_date = datetime.strptime(day["object1"], "%Y-%m-%d").date()
-            key = scoring_date.strftime("%b %d")
-            if "0" in key and not key.endswith("0"):
-                key = key.replace("0", "")
+            # Fantrax's periodList renders the day with no leading zero ("Oct 5", not
+            # "Oct 05"), so build the lookup key from the unpadded day directly rather
+            # than string-munging strftime("%b %d") output.
+            key = f"{scoring_date.strftime('%b')} {scoring_date.day}"
             self.scoring_dates[period_to_day_list[key]] = scoring_date
         self.scoring_periods = {p["value"]: ScoringPeriod(self, p) for p in responses[3]["displayedLists"]["scoringPeriodList"] if p["name"] != "Full Season"}
         self._scoring_periods_lookup = None
@@ -88,7 +158,18 @@ class League:
     def _update_teams(self, team_data: dict | list) -> None:
         if isinstance(team_data, list):
             team_data = {data["id"]: data for data in team_data}
-        self.teams = [Team(self, team_id, data) for team_id, data in team_data.items()]
+        # Data sources carry different team fields (standings responses lack the
+        # commissioner flag and most logo sizes), so merge into what's already known
+        # instead of downgrading, and keep any already-fetched owners.
+        previous = {t.id: t for t in getattr(self, "teams", [])}
+        self.teams = []
+        for team_id, data in team_data.items():
+            team = Team(self, team_id, previous[team_id]._data | data if team_id in previous else data)
+            if team_id in previous:
+                team._owners = previous[team_id]._owners
+                team._salary_cap = previous[team_id]._salary_cap
+                team._salary_cap_fetched = previous[team_id]._salary_cap_fetched
+            self.teams.append(team)
         self._team_lookup = None
 
     @property
@@ -143,24 +224,11 @@ class League:
 
         if playoffs:
             playoff_responses = api.get_standings(self, views=["PLAYOFFS"] + [tab["id"] for tab in response["displayedLists"]["tabs"] if tab["id"].startswith(".")])
-
-            other_data = {}
-            for bracket_response in playoff_responses[1:]:
-                other_id = bracket_response["displayedSelections"]["view"]
-                name = next((tab["name"] for tab in bracket_response["displayedLists"]["tabs"] if tab["id"] == other_id), None)
-                for obj in bracket_response["tableList"]:
-                    if obj["caption"] == "Standings":
-                        continue
-                    playoff_number = int(re.search(r"(\d+)$", obj["caption"]).group())
-                    if playoff_number not in other_data:
-                        other_data[playoff_number] = []
-                    other_data[playoff_number].append((name, obj))
-
+            other_data = _index_playoff_brackets(playoff_responses[1:])
             for obj in reversed(playoff_responses[0]["tableList"]):
                 if obj["caption"] == "Standings":
                     continue
-                playoff_number = int(re.search(r"(\d+)$", obj["caption"]).group())
-                scoring_period = ScoringPeriodResult(self, obj, other_data=other_data[playoff_number] if playoff_number in other_data else None)
+                scoring_period = ScoringPeriodResult(self, obj, other_data=other_data.get(period_number(obj["caption"])), playoffs=True)
                 periods[scoring_period.period.number] = scoring_period
 
         return periods
@@ -176,13 +244,35 @@ class League:
             Standings: Standings object that corresponds with the period standing.
 
         """
-        kwargs = {}
+        kwargs: dict[str, str] = {}
         if scoring_period_number is not None:
-            kwargs["period"] = scoring_period_number
+            kwargs["period"] = str(scoring_period_number)
             kwargs["timeframeType"] = "BY_PERIOD"
             kwargs["timeStartType"] = "PERIOD_ONLY" if only_period else "FROM_SEASON_START"
         response = api.get_standings(self, **kwargs)
+        # Once playoffs start, Fantrax defaults to the playoff view, so re-request the
+        # season standings view: COMBINED for divisional leagues, REGULAR_SEASON otherwise.
+        displayed_view = response.get("displayedSelections", {}).get("view")
+        tab_ids = [tab["id"] for tab in response.get("displayedLists", {}).get("tabs", [])]
+        season_view = next((v for v in ("COMBINED", "REGULAR_SEASON") if v in tab_ids), None)
+        if season_view and displayed_view != season_view:
+            response = api.get_standings(self, view=season_view, **kwargs)
         return Standings(self, response["tableList"][0], scoring_period_number=scoring_period_number)
+
+    def playoff_standings(self) -> Standings:
+        """Returns Standings object for the playoff bracket.
+
+        Returns:
+            Standings: Standings object for the playoff bracket.
+
+        Raises:
+            FantraxException: When the League has no playoff standings.
+
+        """
+        response = api.get_standings(self, view="PLAYOFFS")
+        if response.get("displayedSelections", {}).get("view") != "PLAYOFFS":
+            raise FantraxException(f"League {self.name} has no playoff standings")
+        return Standings(self, response["tableList"][0])
 
     def pending_trades(self) -> list[Trade]:
         """Returns a list of Trade objects that represent pending trades.
@@ -222,6 +312,12 @@ class League:
     def transactions(self, count: int = 100) -> list[Transaction]:
         """Returns a list of Transaction objects that represent the latest transactions.
 
+        ``count`` is the number of transactions wanted, which is independent of the
+        server's per-page cap: pages are fetched and accumulated until enough
+        transactions are collected or the history is exhausted. Rows are grouped by
+        ``txSetId`` over the combined pages so a transaction split across a page
+        boundary is still assembled correctly.
+
         Args:
             count (int): Number of transactions to return, defaults to 100.
 
@@ -229,17 +325,21 @@ class League:
             list[Transaction]: List of Transaction objects that represent the latest transactions.
 
         """
-        response = api.get_transaction_history(self, per_page_results=count)
-        transactions = []
-        transaction_data = []
-        for row in response["table"]["rows"]:
-            if transaction_data and row["txSetId"] != transaction_data[0]["txSetId"]:
-                transactions.append(Transaction(self, transaction_data))
-                transaction_data = []
-            transaction_data.append(row)
-        if transaction_data:
-            transactions.append(Transaction(self, transaction_data))
-        return transactions
+        rows: list[dict] = []
+        page = 1
+        while True:
+            response = api.get_transaction_history(self, page_number=page)
+            rows.extend(response["table"]["rows"])
+            # Fantrax packs whole transaction-sets onto a page, so the row count per page
+            # varies; the reliable end-of-history signal is the paginatedResultSet metadata.
+            total_pages = response.get("paginatedResultSet", {}).get("totalNumPages", page)
+            groups = _group_transaction_rows(rows)
+            # Stop once there are more groups than requested (so the count-th group is
+            # known-complete, not still being filled by a later page) or no pages remain.
+            if len(groups) > count or page >= total_pages:
+                break
+            page += 1
+        return [Transaction(self, group) for group in _group_transaction_rows(rows)[:count]]
 
     def position_counts(self, team_id: str, scoring_period_number: int | None = None) -> dict[str, PositionCount]:
         """Returns a Dictionary of PositionCount objects that represents the positions used for a given Team ID for a specific period or the latest period's standings when scoring_period_number is None.
@@ -276,28 +376,17 @@ class League:
         if scoring_date not in self.scoring_dates.values():
             raise DateNotInSeason(scoring_date)
         response = api.get_live_scoring_stats(self, scoring_date=scoring_date)
-        scorer_map = {}
-        for _, data in response["scorerMap"].items():
-            for _, data2 in data.items():
-                for _, data3 in data2.items():
-                    for player in data3:
-                        if player["scorer"]["scorerId"] not in scorer_map:
-                            scorer_map[player["scorer"]["scorerId"]] = player["scorer"]
-        active_teams = []
-        for matchup in response["matchups"]:
-            team1, team2 = matchup.split("_")
-            active_teams.append(team1)
-            active_teams.append(team2)
-        final_scores = {}
+        scorer_map = _build_scorer_map(response)
+        active_teams = _active_team_ids(response)
+        category_lookup = _build_category_lookup(response)
+        final_scores: dict[str, list[LivePlayer]] = {}
         for team_id, data in response["statsPerTeam"]["allTeamsStats"].items():
             if team_id not in active_teams:
                 continue
-            if team_id not in final_scores:
-                final_scores[team_id] = []
-            for scorer_id, pts in data["ACTIVE"]["statsMap"].items():
+            players = final_scores.setdefault(team_id, [])
+            for scorer_id, stats in data["ACTIVE"]["statsMap"].items():
                 if not scorer_id.startswith("_"):
-                    player_data = scorer_map[scorer_id]
-                    final_scores[team_id].append(LivePlayer(self, player_data, team_id, pts["object1"], scoring_date))
+                    players.append(LivePlayer(self, scorer_map[scorer_id], team_id, stats, scoring_date, category_lookup))
         return final_scores
 
     def team_roster(self, team_id: str, period_number: int | None = None) -> Roster:
